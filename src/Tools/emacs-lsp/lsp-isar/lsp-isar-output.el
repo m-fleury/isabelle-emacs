@@ -690,19 +690,41 @@ YXML markup (Isabelle2026) is parsed directly; HTML or plain text
   "Parse Isabelle output CONTENT asynchronously and number
 LSP-ISAR-OUTPUT-CURRENT-OUTPUT-NUMBER-RES."
   (save-excursion
-    (session-async-start
-     ;; session-async serializes the result with prin1 using
-     ;; print-escape-control-characters, which emits octal escapes (\12)
-     ;; that are invalid JSON: pass the result through json-encode-string
-     ;; first, so the wire format stays valid JSON.
-     `(lambda ()
-	(json-encode-string
-	 (prin1-to-string (lsp-isar-output-recalculate-async ,content))))
-     (lambda (content)
-       (lsp-isar-output-give-parsed-goal
-	lsp-isar-output-current-output-number-res
-	(car (read-from-string (json-parse-string content)))))
-     lsp-isar-output-session-name)))
+    ;; session-async serializes both the request and its result with prin1
+    ;; (print-escape-control-characters, print-escape-nonascii), which
+    ;; corrupts large payloads on the wire: octal escapes (\\12) are invalid
+    ;; JSON and raw bytes are invalid UTF-8.  Ship only file names through
+    ;; the session-async channel: write CONTENT to a file, let the worker
+    ;; read it, and let the worker return the name of a file with the result.
+    (let* ((content-file (make-temp-file "lsp-isar-content-"))
+	   (coding-system-for-write
+	    (if (multibyte-string-p content) 'utf-8 'no-conversion)))
+      (write-region content nil content-file nil 0)
+      (session-async-start
+       `(lambda ()
+	  (let ((content
+		 (with-temp-buffer
+		   (let ((coding-system-for-read 'utf-8))
+		     (insert-file-contents ,content-file))
+		   (buffer-string))))
+	    (let ((result-file (make-temp-file "lsp-isar-result-")))
+	      (let ((coding-system-for-write 'utf-8))
+		(with-temp-file result-file
+		  (insert (prin1-to-string
+			   (lsp-isar-output-recalculate-async content)))))
+	      result-file)))
+       (lambda (result-file)
+	 (unwind-protect
+	     (lsp-isar-output-give-parsed-goal
+	      lsp-isar-output-current-output-number-res
+	      (car (read-from-string
+		    (with-temp-buffer
+		      (let ((coding-system-for-read 'utf-8))
+			(insert-file-contents result-file))
+		      (buffer-string)))))
+	   (ignore-errors (delete-file result-file))
+	   (ignore-errors (delete-file content-file))))
+       lsp-isar-output-session-name))))
 
 (defun lsp-isar-output-recalculate-sync (content)
   (let
