@@ -708,20 +708,30 @@ LSP-ISAR-OUTPUT-CURRENT-OUTPUT-NUMBER-RES."
 		     (insert-file-contents ,content-file))
 		   (buffer-string))))
 	    (let ((result-file (make-temp-file "lsp-isar-result-")))
-	      (let ((coding-system-for-write 'utf-8))
-		(with-temp-file result-file
-		  (insert (prin1-to-string
-			   (lsp-isar-output-recalculate-async content)))))
+	      ;; compute the printed result BEFORE with-temp-file: the
+	      ;; calculation switches the current buffer, so inserting inside
+	      ;; with-temp-file would write an empty file
+	      (let ((print-str (prin1-to-string
+			(lsp-isar-output-recalculate-async content))))
+		(let ((coding-system-for-write 'utf-8))
+		  (with-temp-file result-file
+		    (insert print-str))))
 	      result-file)))
        (lambda (result-file)
 	 (unwind-protect
-	     (lsp-isar-output-give-parsed-goal
-	      lsp-isar-output-current-output-number-res
-	      (car (read-from-string
-		    (with-temp-buffer
-		      (let ((coding-system-for-read 'utf-8))
-			(insert-file-contents result-file))
-		      (buffer-string)))))
+	     (condition-case err
+		 (lsp-isar-output-give-parsed-goal
+		  lsp-isar-output-current-output-number-res
+		  (car (read-from-string
+			(with-temp-buffer
+			  (let ((coding-system-for-read 'utf-8))
+			    (insert-file-contents result-file))
+			  (buffer-string)))))
+	       (error
+		(message "lsp-isar: async result unusable (%s), recalculating synchronously" err)
+		(lsp-isar-output-give-parsed-goal
+		 lsp-isar-output-current-output-number-res
+		 (lsp-isar-output-recalculate-sync content))))
 	   (ignore-errors (delete-file result-file))
 	   (ignore-errors (delete-file content-file))))
        lsp-isar-output-session-name))))
