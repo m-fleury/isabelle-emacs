@@ -507,7 +507,24 @@ functions adds up.  So any optimisation would help."
 	  ;; markup as bare elements, e.g. <notation>, <proof>, so the
 	  ;; tag name itself must not be printed)
 	  (_
-	   (setq contents (append (dom-children content) contents)))))))))
+	   (setq contents (append (dom-children content) contents))))))))
+  ;; Isabelle2026 markup may start with breaks, which show up as blank
+  ;; lines at the top of the state panel: remove them and shift the
+  ;; recorded decoration positions accordingly
+  (with-current-buffer lsp-isar-output-state-buffer
+    (let ((inhibit-read-only t))
+      (goto-char (point-min))
+      (while (looking-at-p "[ \t]*\n")
+	(forward-line 1))
+      (unless (eq (point) (point-min))
+	(let ((n (- (point) (point-min))))
+	  (delete-region (point-min) (point))
+	  (setq lsp-isar-output-state-deco
+		(mapcar (lambda (d)
+			  (list (max 1 (- (car d) n))
+				(max 1 (- (cadr d) n))
+				(caddr d)))
+			lsp-isar-output-state-deco)))))))
 
 (defun lsp-isar-output-replace-regexp-all-occs (REGEXP TO-STRING)
   "Replace all occurences of REGEXP by TO-STRING.
