@@ -40,14 +40,14 @@ object Language_Server {
 
     def build(no_build: Boolean = false, progress: Progress = new Progress): Build.Results =
       Build.build(options,
-        selection = Sessions.Selection.session(logic),
+        selection = Sessions.Selection.session(session_background.session_name),
         build_heap = true, no_build = no_build, dirs = session_dirs,
         infos = session_background.infos,
         progress = progress)
 
     if (!session_no_build && !build(no_build = true).ok) {
-      build_started(logic)
-      if (!build(progress = build_progress).ok) build_failed(logic)
+      build_started(session_background.session_name)
+      if (!build(progress = build_progress).ok) build_failed(session_background.session_name)
     }
 
     session_background
