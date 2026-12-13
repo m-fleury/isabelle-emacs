@@ -41,6 +41,7 @@
 (require 'dash)
 
 (require 'dom)
+(require 'json)
 (require 'session-async)
 (require 'lsp-protocol)
 (require 'lsp-isar-types)
@@ -130,6 +131,17 @@ Use nil for infinity"
 ;; The choice of async is rather random, but there are not that many options and the
 ;; documentation is good enough...
 ;;
+(defconst lsp-isar-output--span-classes
+  '("state_message" "information_message" "tracing_message" "warning_message"
+    "legacy_message" "writeln_message" "error_message"
+    "intensify" "keyword1" "keyword2" "keyword3" "keyword4"
+    "fixed" "free" "inner_string" "tfree" "tvar" "var" "bound" "skolem"
+    "const" "sendback")
+  "Markup class names handled by the span clause of
+`lsp-isar-output-parse-output'.  Isabelle2025-2 sent them as
+<span class=\"...\"> in HTML output; Isabelle2026 sends them as bare
+elements in YXML output, so they are normalized to spans first.")
+
 (defun lsp-isar-output-parse-output (contents)
   "Parse Isabelle output CONTENTS.
 
@@ -153,6 +165,13 @@ functions adds up.  So any optimisation would help."
 	;; (message "unrecognised %s" content)
 	(insert (format "%s" content)))
        (t
+	;; Isabelle2026 sends markup as bare elements (YXML) instead of
+	;; <span class="..."> (HTML of Isabelle2025-2): normalize
+	(let ((tag (dom-tag content)))
+	  (when (and (symbolp tag)
+		     (member (symbol-name tag) lsp-isar-output--span-classes))
+	    (setq content
+	      (cons 'span (cons (list (cons 'class (symbol-name tag))) (dom-children content))))))
 	(pcase (dom-tag content)
 	  ('lsp-isar-output-select-state-buffer
 	   (setq lsp-isar-output--state-selected t)
@@ -171,7 +190,9 @@ functions adds up.  So any optimisation would help."
 	  ('xmlns nil)
 	  ('meta nil)
 	  ('link nil)
-	  ('xml_body nil)
+	  ;; Isabelle2026 YXML puts the content inside xml_body (was empty in 2025-2 HTML)
+	  ('xml_body
+	   (setq contents (append (dom-children content) contents)))
 	  ('path nil)
 
 	  ('head
@@ -482,16 +503,11 @@ functions adds up.  So any optimisation would help."
 
 	  ('p nil) ;; libxml odd behaviour
 
+	  ;; unknown element: splice the children (Isabelle2026 sends all
+	  ;; markup as bare elements, e.g. <notation>, <proof>, so the
+	  ;; tag name itself must not be printed)
 	  (_
-	   (if (listp (dom-tag content))
-	       (progn
-		 ;; (message "unrecognised node %s" (dom-tag content))
-		 (insert (format "%s" (dom-tag content)))
-		 (mapc 'lsp-isar-output-parse-output (dom-children content)))
-	     (progn
-	       ;; (message "unrecognised content %s; node is: %s; string: %s %s"
-	       ;;       content (dom-tag content) (stringp (dom-tag content)) (listp content))
-	       (insert (format "%s" (dom-tag content))))))))))))
+	   (setq contents (append (dom-children content) contents)))))))))
 
 (defun lsp-isar-output-replace-regexp-all-occs (REGEXP TO-STRING)
   "Replace all occurences of REGEXP by TO-STRING.
@@ -509,6 +525,74 @@ Lisp equivalent of `replace-regexp' as indicated in the help."
     (lsp-isar-output--update-state-and-output-buffer lsp-isar-output--previous-goal)
     (setq lsp-isar-output-maximal-time old-timeout)))
 
+
+(defun lsp-isar-output--yxml-p (content)
+  "Return non-nil if CONTENT contains YXML markup (control char 5)."
+  (and content (string-match-p (regexp-quote (string 5)) content)))
+
+(defun lsp-isar-output--yxml-parse (content)
+  "Parse Isabelle YXML markup CONTENT directly into a DOM list,
+in the shape produced by `libxml-parse-html-region': elements are
+\(TAG ((ATTR . VALUE) ...) CHILD ...) and text nodes are strings.
+See src/Pure/PIDE/yxml.scala for the YXML format (control chars 5
+and 6 as element markers)."
+  (let ((x (string 5))
+	(y (string 6))
+	(stack nil)   ;; frames: (TAG ATTRS CHILDREN-reversed)
+	(roots nil))
+    (dolist (chunk (split-string content x t))
+      (cond
+       ;; end of element: X Y X
+       ((string= chunk y)
+	(let ((frame (pop stack)))
+	  (when frame
+	    (let ((node (cons (nth 0 frame) (cons (nth 1 frame) (nreverse (nth 2 frame))))))
+	      (if stack
+		  (push node (nth 2 (car stack)))
+		(push node roots))))))
+       ;; start of element: X Y NAME (Y ATTR=VALUE)* X
+       ((string-prefix-p y chunk)
+	(let* ((fields (split-string chunk y nil))
+	       (name (nth 1 fields))
+	       (atts (cl-remove-if #'string-empty-p (nthcdr 2 fields)))
+	       (attrs
+		(mapcar (lambda (att)
+			  (let ((eq (string-match "=" att)))
+			    (if eq
+				(cons (intern (substring att 0 eq))
+				      (substring att (1+ eq)))
+			      (cons (intern att) nil))))
+			atts)))
+	  (push (list (intern name) attrs nil) stack)))
+       ;; plain text
+       (t
+	(if stack
+	    (push chunk (nth 2 (car stack)))
+	  (push chunk roots)))))
+    ;; tolerate unbalanced input: close remaining open elements
+    (while stack
+      (let ((frame (pop stack)))
+	(let ((node (cons (nth 0 frame) (cons (nth 1 frame) (nreverse (nth 2 frame))))))
+	  (if stack
+	      (push node (nth 2 (car stack)))
+	    (push node roots)))))
+    (nreverse roots)))
+
+(defun lsp-isar-output--parse-content (content)
+  "Parse Isabelle output CONTENT into a DOM list.
+YXML markup (Isabelle2026) is parsed directly; HTML or plain text
+(Isabelle2025-2, or vscode_html_output off) goes through libxml."
+  (cond
+   ((not content) nil)
+   ((lsp-isar-output--yxml-p content)
+    (lsp-isar-output--yxml-parse content))
+   (t
+    (with-temp-buffer
+      (insert "$")
+      (insert content)
+      ;; Isabelle's HTML and Emacs's HTML disagree, so we preprocess the output.
+      (lsp-isar-output--prepare-html)
+      (libxml-parse-html-region (point-min) (point-max))))))
 
 (defun lsp-isar-output--prepare-html ()
   "fixes the html output from Isabelle to match the expectation from emacs"
@@ -535,19 +619,7 @@ Lisp equivalent of `replace-regexp' as indicated in the help."
 	  (with-current-buffer lsp-isar-output-buffer
 	    (read-only-mode -1)
 	    (erase-buffer))
-	  (with-temp-buffer
-	    (if content
-		(progn
-		  (insert "$")
-		  (insert content)
-		  ;; (message (buffer-string))
-		  ;; Isabelle's HTML and Emacs's HMTL disagree, so
-		  ;; we preprocess the output.
-		  (lsp-isar-output--prepare-html)
-
-		  ;; (message (buffer-string))
-		  ;; (message "%s"(libxml-parse-html-region  (point-min) (point-max)))
-		  (setq parsed-content (libxml-parse-html-region (point-min) (point-max))))))
+	  (setq parsed-content (lsp-isar-output--parse-content content))
 	  (with-current-buffer lsp-isar-output-state-buffer
 	    (let ((inhibit-read-only t))
 	      (erase-buffer)
@@ -619,8 +691,17 @@ Lisp equivalent of `replace-regexp' as indicated in the help."
 LSP-ISAR-OUTPUT-CURRENT-OUTPUT-NUMBER-RES."
   (save-excursion
     (session-async-start
-     `(lambda () (lsp-isar-output-recalculate-async ,content))
-     (lambda (content) (lsp-isar-output-give-parsed-goal lsp-isar-output-current-output-number-res content))
+     ;; session-async serializes the result with prin1 using
+     ;; print-escape-control-characters, which emits octal escapes (\12)
+     ;; that are invalid JSON: pass the result through json-encode-string
+     ;; first, so the wire format stays valid JSON.
+     `(lambda ()
+	(json-encode-string
+	 (prin1-to-string (lsp-isar-output-recalculate-async ,content))))
+     (lambda (content)
+       (lsp-isar-output-give-parsed-goal
+	lsp-isar-output-current-output-number-res
+	(car (read-from-string (json-parse-string content)))))
      lsp-isar-output-session-name)))
 
 (defun lsp-isar-output-recalculate-sync (content)
@@ -643,14 +724,7 @@ LSP-ISAR-OUTPUT-CURRENT-OUTPUT-NUMBER-RES."
 	(with-current-buffer lsp-isar-output-buffer
 	  (read-only-mode -1)
 	  (erase-buffer))
-	(with-temp-buffer
-	  (if content
-	      (progn
-		(insert "$")
-		(insert content)
-		(lsp-isar-output--prepare-html)
-		;; (message "%s" (libxml-parse-html-region  (point-min) (point-max)))
-		(setq parsed-content (libxml-parse-html-region (point-min) (point-max))))))
+	(setq parsed-content (lsp-isar-output--parse-content content))
 
 	(with-current-buffer lsp-isar-output-state-buffer
 	  (let ((inhibit-read-only t))
@@ -673,6 +747,7 @@ LSP-ISAR-OUTPUT-CURRENT-OUTPUT-NUMBER-RES."
       (progn
 	(require 'dom)
 	(require 'subr-x)
+	(require 'json)
 	(require 'lsp-isar-output)
 	(defun lsp-isar-output-remove-quotes-from-string (obj)
 	  (string-remove-suffix "'" (string-remove-prefix "'" obj)))
@@ -703,14 +778,7 @@ LSP-ISAR-OUTPUT-CURRENT-OUTPUT-NUMBER-RES."
 		(with-current-buffer lsp-isar-output-buffer
 		  (read-only-mode -1)
 		  (erase-buffer))
-		(with-temp-buffer
-		  (if content
-		      (progn
-			(insert "$")
-			(insert content)
-			(lsp-isar-output--prepare-html)
-			;; (message "%s" (libxml-parse-html-region  (point-min) (point-max)))
-			(setq parsed-content (libxml-parse-html-region (point-min) (point-max))))))
+		(setq parsed-content (lsp-isar-output--parse-content content))
 
 		(with-current-buffer lsp-isar-output-state-buffer
 		  (let ((inhibit-read-only t))
